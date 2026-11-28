@@ -45,6 +45,7 @@ class UniversityLectureHallConfig(EnvironmentConfig):
     camera_max_y: float = 8.0
     camera_max_x: float = 13.5
     slide_points_positive_y: bool = True
+    human_max_z_offset: float = 4.0
 
 @dataclass
 class CameraConfig:
@@ -72,8 +73,9 @@ class GeneratorConfig:
     render_engine: str = "BLENDER_EEVEE_NEXT"
     simplify_render: bool = True
     texture_limit: int = 2048
-    proj_screen_name = "ProjectionScreen"
-    camera_name = "DatasetCamera"
+    proj_screen_name: str = "ProjectionScreen"
+    camera_name: str = "DatasetCamera"
+    human_name: str = "Human"
     debug: bool = False
 
     def validate(self) -> None:
@@ -327,6 +329,11 @@ def alter_environment(
     randomize_slide_pos(
         Vector, projection_plane, env_config, generator_config, image_aspect
     )
+    randomize_human_pos(
+        bpy,
+        generator_config,
+        env_config
+    )
     corners = randomize_camera(
         bpy,
         Vector,
@@ -340,11 +347,24 @@ def alter_environment(
     return corners
 
 
-def reset_environment(projection_plane, camera, projection_plane_pos, camera_pos, projection_plane_scale):
+def reset_environment(projection_plane, camera, human, projection_plane_pos, camera_pos, projection_plane_scale, human_base_position):
     projection_plane.location = projection_plane_pos
     projection_plane.scale = projection_plane_scale
     camera.location = camera_pos
+    human.location = human_base_position
 
+def randomize_human_pos(bpy, generator_config: GeneratorConfig, env_config):
+    human_object_name = generator_config.human_name
+    max_offset_x = env_config.human_max_z_offset
+    human = bpy.data.objects.get(human_object_name)
+    if human is None:
+        raise ValueError(f"Object '{human_object_name}' not found")
+    
+    x_offset = random.uniform(-max_offset_x, max_offset_x)
+    human.location.x += x_offset
+
+    rotation = random.uniform(0., 359.)
+    human.rotation_euler.z = math.radians(rotation)
 
 def randomize_slide_pos(
     Vector,
@@ -562,6 +582,7 @@ def generate_dataset(config: GeneratorConfig) -> None:
     )
     env_config = UniversityLectureHallConfig()
 
+    counter = 0
     for environment, environment_samples in assignments.items():
         if not environment_samples:
             continue
@@ -574,6 +595,7 @@ def generate_dataset(config: GeneratorConfig) -> None:
 
         camera = bpy.data.objects.get(config.camera_name)
         projection_screen = bpy.data.objects.get(config.proj_screen_name)
+        human = bpy.data.objects.get(config.human_name)
         if camera is None:
             camera = bpy.context.scene.camera
         if camera is None:
@@ -583,6 +605,7 @@ def generate_dataset(config: GeneratorConfig) -> None:
         camera_base_position = camera.location.copy()
         projection_screen_base_position = projection_screen.location.copy()
         projection_screen_base_scale = projection_screen.scale.copy()
+        human_base_position = human.location.copy()
         _debug(
             config,
             "environment",
@@ -598,6 +621,7 @@ def generate_dataset(config: GeneratorConfig) -> None:
         )
 
         for sample_index, slide, _sample_seed in environment_samples:
+            counter+=1
             _debug(
                 config,
                 "sample",
@@ -609,7 +633,7 @@ def generate_dataset(config: GeneratorConfig) -> None:
                 "split=",
                 split_by_slide[slide.slide_id],
             )
-            reset_environment(projection_screen, camera, projection_screen_base_position, camera_base_position, projection_screen_base_scale)
+            reset_environment(projection_screen, camera, human, projection_screen_base_position, camera_base_position, projection_screen_base_scale, human_base_position)
             corners = alter_environment(bpy,
                               Vector,
                               Euler,
@@ -652,6 +676,7 @@ def generate_dataset(config: GeneratorConfig) -> None:
                 "pixel_coordinates": pixel_coords,
                 "visibility": visibility,
             })
+            print(f"=== [INFO]: Image {counter} done.")
 
     _debug(config, "annotation counts:", {name: len(v) for name, v in annotations.items()})
     for split, values in annotations.items():
