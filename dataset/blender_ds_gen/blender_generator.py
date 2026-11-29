@@ -34,6 +34,19 @@ class EnvironmentConfig:
     pass
 
 @dataclass
+class ClassroomConfig(EnvironmentConfig):
+    # Height of background is 1.44 (in y)
+    background_max_z: float = 0.27 # is actually y 
+    background_max_x: float = 0.245
+    screen_slide_z_offset: float = 0.
+
+    camera_max_y: float = 3
+    camera_max_x: float = 3.1
+
+    slide_points_positive_y: bool = True
+    human_max_x_offset: float = 3.5
+
+@dataclass
 class UniversityLectureHallConfig(EnvironmentConfig):
     # no change in y direction
     # Screen box: center (0, -5.67535, 2.60699), dims X=9.35636m, Z=3.20332m
@@ -45,7 +58,7 @@ class UniversityLectureHallConfig(EnvironmentConfig):
     camera_max_y: float = 8.0
     camera_max_x: float = 13.5
     slide_points_positive_y: bool = True
-    human_max_z_offset: float = 4.0
+    human_max_x_offset: float = 4.0
 
 @dataclass
 class CameraConfig:
@@ -77,6 +90,7 @@ class GeneratorConfig:
     camera_name: str = "DatasetCamera"
     human_name: str = "Human"
     debug: bool = False
+    env_config_selected: str = ""
 
     def validate(self) -> None:
         if self.samples < 0 or self.width <= 0 or self.height <= 0:
@@ -355,7 +369,7 @@ def reset_environment(projection_plane, camera, human, projection_plane_pos, cam
 
 def randomize_human_pos(bpy, generator_config: GeneratorConfig, env_config):
     human_object_name = generator_config.human_name
-    max_offset_x = env_config.human_max_z_offset
+    max_offset_x = env_config.human_max_x_offset
     human = bpy.data.objects.get(human_object_name)
     if human is None:
         raise ValueError(f"Object '{human_object_name}' not found")
@@ -381,7 +395,10 @@ def randomize_slide_pos(
 
     max_offset_x = env_config.background_max_x
     max_offset_z = env_config.background_max_z
+
     z_offset = env_config.screen_slide_z_offset
+    if not z_offset:
+        z_offset = 0
 
     base_width = base_dimensions.x
     base_height = base_dimensions.y
@@ -533,6 +550,12 @@ def create_placeholder_slides(directory: Path, count: int = 12, seed: int = 1234
         paths.append(path)
     return paths
 
+def _map_env_config(key: str) -> EnvironmentConfig:
+    if key.lower() == "clsl":
+        return ClassroomConfig()
+    if key.lower() == "uni":
+        return UniversityLectureHallConfig()
+    raise Exception("No env config was found for the key specified!")
 
 def generate_dataset(config: GeneratorConfig) -> None:
     """Generate images and minimal slide annotations."""
@@ -580,7 +603,7 @@ def generate_dataset(config: GeneratorConfig) -> None:
         camera_min_focal_length=config.camera_min_focal_length,
         camera_max_focal_length=config.camera_max_focal_length,
     )
-    env_config = UniversityLectureHallConfig()
+    env_config = _map_env_config(config.env_config_selected)
 
     counter = 0
     for environment, environment_samples in assignments.items():
@@ -711,6 +734,7 @@ def _parse_args(argv: Iterable[str]) -> GeneratorConfig:
     parser.add_argument("--texture-limit", type=int, default=2048)
     parser.add_argument("--no-render-simplify", action="store_true")
     parser.add_argument("--debug", action="store_true", help="print debug progress information")
+    parser.add_argument("--env-config", type=str, help="Set the Environment Config to use when randomizing and rendering on a given Blender project")
     args = parser.parse_args(list(argv))
     return GeneratorConfig(
         slide_source_dir=args.slide_source_dir,
@@ -731,6 +755,7 @@ def _parse_args(argv: Iterable[str]) -> GeneratorConfig:
         texture_limit=args.texture_limit,
         simplify_render=not args.no_render_simplify,
         debug=args.debug,
+        env_config_selected=args.env_config,
     )
 
 
