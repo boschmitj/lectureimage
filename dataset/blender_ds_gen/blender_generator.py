@@ -35,9 +35,9 @@ class EnvironmentConfig:
 
 @dataclass
 class ClassroomConfig(EnvironmentConfig):
-    # Height of background is 1.44 (in y)
-    background_max_z: float = 0.27 # is actually y 
-    background_max_x: float = 0.245
+    # Height of background is 1.44 (in y), Width is 2.09
+    background_max_x = 1.045
+    background_max_z = 0.72
     screen_slide_z_offset: float = 0.
 
     camera_max_y: float = 3
