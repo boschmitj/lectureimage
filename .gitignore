@@ -153,3 +153,6 @@ vite.config.ts.timestamp-*
 
 Test_image.jpeg
 raw/*
+dataset/blender_ds_gen/**/*.png
+dataset/blender_ds_gen/**/*.json
+environments
