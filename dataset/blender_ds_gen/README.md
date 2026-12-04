@@ -98,7 +98,9 @@ limit. Select `--render-engine CYCLES` or `--no-render-simplify` only when
 higher fidelity is required.
 
 Annotations include the rendered image path, the original slide path, the four
-projected slide-corner pixel coordinates, and per-corner visibility. Rendered
+projected slide-corner pixel coordinates, and per-corner visibility. A
+corner's visibility is 1 only when it is in the camera frame and no other
+scene object occludes it.
 images go to `output_dir/images/{split}/` and annotations to
 `output_dir/annotations/{split}.json` for `train`, `val`, and `test`. Samples
 are drawn from the full slide pool and each image is filed under the split
