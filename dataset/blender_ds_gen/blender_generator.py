@@ -293,12 +293,13 @@ def adjust_camera_angle(bpy, Vector, projection_screen, camera, screen_points_po
     
 
 def compute_corners(Vector, projection_screen, screen_points_pos_y):
+    print("Number of vertices", len(projection_screen.data.vertices))
     # Use actual mesh vertices instead of bound_box corners
     corners = [
         projection_screen.matrix_world @ Vector(vertex.co)
         for vertex in projection_screen.data.vertices
     ]
-
+    print("Number of corners", len(corners))
     # Get either max or min Y coords; max if screen points in positive y direction, min when in negative y direction
     # Note: Works only if aligned with XZ; no rotation applied to screen
     if screen_points_pos_y:
@@ -306,12 +307,13 @@ def compute_corners(Vector, projection_screen, screen_points_pos_y):
     else:
         y = min(corner.y for corner in corners)
 
-    # Select only those vertices with the same y component
+    # Select only those vertices with the same y component or every one if there are just 4 corners
+    if len(corners) == 4:
+        return corners
     selected_corners = [
         corner for corner in corners
         if abs(corner.y - y) < 1e-6
     ]
-
     return selected_corners
 
 def randomize_bg_color(background_obj):
@@ -505,10 +507,19 @@ def randomize_slide_pos(
     slide_obj.scale = new_scale
 
 
-def take_image(bpy, config: GeneratorConfig, corners, camera, world_to_camera_view):
+def take_image(
+    bpy,
+    config: GeneratorConfig,
+    corners,
+    camera,
+    projection_screen,
+    world_to_camera_view,
+):
 
     scene = bpy.context.scene
     bpy.context.view_layer.update()
+    depsgraph = bpy.context.evaluated_depsgraph_get()
+    camera_origin = camera.matrix_world.translation
 
     pixel_coords = []
     visibility = []
@@ -519,13 +530,26 @@ def take_image(bpy, config: GeneratorConfig, corners, camera, world_to_camera_vi
         x = co_2d.x * config.width
         y = (1- co_2d.y) * config.height
 
-        visibility.append(
-            1
-            if co_2d.z >= 0
+        in_frame = (
+            co_2d.z >= 0
             and 0 <= co_2d.x <= 1
             and 0 <= co_2d.y <= 1
-            else 0
         )
+        unoccluded = True
+        if in_frame:
+            ray = corner - camera_origin
+            ray_distance = ray.length
+            if ray_distance > 0:
+                hit, _, _, _, hit_object, _ = scene.ray_cast(
+                    depsgraph,
+                    camera_origin,
+                    ray.normalized(),
+                    distance=ray_distance,
+                )
+                hit_original = getattr(hit_object, "original", hit_object)
+                unoccluded = not hit or hit_original == projection_screen
+
+        visibility.append(int(in_frame and unoccluded))
 
         pixel_coords.append((round(x), round(y)))
 
@@ -751,6 +775,7 @@ def generate_dataset(config: GeneratorConfig) -> None:
                        config,
                        corners,
                        camera,
+                       projection_screen,
                        world_to_camera_view)
 
             split = split_by_slide[slide.slide_id]
