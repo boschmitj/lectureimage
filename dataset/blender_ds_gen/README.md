@@ -17,9 +17,11 @@ for slide in selected:
 ```
 
 Only readable `.jpg`, `.jpeg`, and `.png` files at
-`{partition}/{group_id}/{slide_deck_id}/...` are included. Decks are assigned
-as a unit to `train`, `val`, or `test`, preventing slides from one presentation
-from crossing split boundaries.
+`{partition}/{slide_deck_id}/...` or
+`{partition}/{group_id}/{slide_deck_id}/...` are included. The shorter layout
+uses `ungrouped` as its group ID. Decks are assigned as a unit to `train`,
+`val`, or `test`, preventing slides from one presentation from crossing split
+boundaries.
 
 Install the image validator with:
 
@@ -69,6 +71,30 @@ blender --background --python blender_generator.py -- \
   --samples 1
 ```
 
+Replace `blender` with path to Windows Blender executable when running in WSL2 with the Windows Blender installation (big performance degradations when working with wsl blender installation).
+When the slide source is under `/home`, create or refresh the discovery cache in
+WSL first. Windows Blender can then use that validated cache instead of walking
+and decoding every slide over the WSL network share:
+
+```bash
+conda run -n ai python -c "from pathlib import Path; from slide_dataset import discover_slides; print(len(discover_slides('/home/josh/projects/lectureimage/raw', cache_path=Path('preview/.slide_discovery.json'))))"
+```
+
+Then adapt the file paths and pass `--trust-slide-cache`:
+```bash
+BLENDER="/mnt/c/Program Files (x86)/Steam/steamapps/common/Blender/blender.exe"
+
+"$BLENDER" --background \
+  --python "$(wslpath -w "$PWD/blender_generator.py")" -- \
+  --slide-source-dir "$(wslpath -w /home/josh/projects/lectureimage/raw)" \
+  --environment-dir "$(wslpath -w /home/josh/projects/lectureimage/environments)" \
+  --samples 10 \
+  --output-dir "$(wslpath -w "$PWD/preview")" \
+  --seed 42 \
+  --trust-slide-cache \
+  --debug
+```
+
 Available options:
 
 - `--slide-source-dir` — directory of validated slides (default: the packaged
@@ -89,6 +115,8 @@ Available options:
   (default: `BLENDER_EEVEE_NEXT`)
 - `--texture-limit` — texture pixel limit (default: 2048)
 - `--no-render-simplify` — disable render simplification
+- `--trust-slide-cache` — use an existing validated slide cache without rescanning
+  source files; refresh the cache from WSL when the source changes
 - `--debug` — print debug progress information
 
 The default render profile uses Eevee Next, 32 render samples (TAA render
