@@ -8,6 +8,7 @@ everything in this module adapts an already-built environment at render time.
 from __future__ import annotations
 
 import argparse
+import colorsys
 import json
 import math
 import random
@@ -31,20 +32,29 @@ from slide_dataset import (
 
 @dataclass
 class EnvironmentConfig:
-    pass
+    background_max_x: float
+    background_max_z: float
+    screen_slide_z_offset: float
+    camera_max_y: float
+    camera_max_x: float
+    slide_points_positive_y: bool
+    human_max_x_offset: float
+    change_bg_color: bool
 
 @dataclass
 class ClassroomConfig(EnvironmentConfig):
     # Height of background is 1.44 (in y), Width is 2.09
-    background_max_x = 1.045
-    background_max_z = 0.72
+    background_max_x: float = 2.09 / 2 + 1.0
+    background_max_z: float = 1.44 / 2 + 0.2
     screen_slide_z_offset: float = 0.
 
-    camera_max_y: float = 3
+    camera_max_y: float = 3.0
     camera_max_x: float = 3.1
 
     slide_points_positive_y: bool = True
     human_max_x_offset: float = 3.5
+    change_bg_color: bool = True
+
 
 @dataclass
 class UniversityLectureHallConfig(EnvironmentConfig):
@@ -59,6 +69,21 @@ class UniversityLectureHallConfig(EnvironmentConfig):
     camera_max_x: float = 13.5
     slide_points_positive_y: bool = True
     human_max_x_offset: float = 4.0
+    change_bg_color: bool = True
+
+
+@dataclass
+class DdlcClassroom(EnvironmentConfig):
+    # X allows 11m center travel for the 11.6m base slide; Z is half the background height.
+    background_max_x: float = 16.8
+    background_max_z: float = 5.3
+    screen_slide_z_offset: float = 0.0
+    camera_max_y: float = 14.0
+    camera_max_x: float = 18.0
+    slide_points_positive_y: bool = True
+    human_max_x_offset: float = 24.0
+    change_bg_color: bool = False
+
 
 @dataclass
 class CameraConfig:
@@ -89,8 +114,8 @@ class GeneratorConfig:
     proj_screen_name: str = "ProjectionScreen"
     camera_name: str = "DatasetCamera"
     human_name: str = "Human"
+    background_name: str = "Background"
     debug: bool = False
-    env_config_selected: str = ""
 
     def validate(self) -> None:
         if self.samples < 0 or self.width <= 0 or self.height <= 0:
@@ -179,10 +204,21 @@ def place_slide_on_image(
     projection_plane = bpy.data.objects.get(projection_screen_name)
     material = projection_plane.active_material
 
-    image_node = next(
-        node for node in material.node_tree.nodes
-        if node.type == "TEX_IMAGE"
-    )
+    image_node = None
+    if material is not None and material.node_tree is not None:
+        image_node = next(
+            (node for node in material.node_tree.nodes if node.type == "TEX_IMAGE"),
+            None,
+        )
+    if image_node is None:
+        projection_material = bpy.data.materials.get("ProjectionMaterial")
+        if projection_material is not None and projection_material.node_tree is not None:
+            image_node = projection_material.node_tree.nodes.get("SlideTexture")
+    if image_node is None or image_node.type != "TEX_IMAGE":
+        raise ValueError(
+            f"No image texture node found on {projection_screen_name!r} "
+            "or as 'SlideTexture' in 'ProjectionMaterial'"
+        )
     image = bpy.data.images.load(
         str(image_path),
         check_existing=True
@@ -277,6 +313,35 @@ def compute_corners(Vector, projection_screen, screen_points_pos_y):
     ]
 
     return selected_corners
+
+def randomize_bg_color(background_obj):
+    if random.random() < 0.5: 
+        return
+    material = background_obj.active_material
+    if material is None:
+        raise ValueError(f"Object '{background_obj.name}' has no active material")
+    if not material.use_nodes or material.node_tree is None:
+        raise ValueError(f"Material on object '{background_obj.name}' does not use nodes")
+
+    principled = next(
+        (node for node in material.node_tree.nodes if node.type == "BSDF_PRINCIPLED"),
+        None,
+    )
+    if principled is None:
+        raise ValueError(f"Material on object '{background_obj.name}' has no Principled BSDF")
+
+    base_color = principled.inputs.get("Base Color")
+    if base_color is None:
+        raise ValueError(f"Principled BSDF on object '{background_obj.name}' has no Base Color input")
+    if base_color.is_linked:
+        raise ValueError(f"Base Color on object '{background_obj.name}' is linked")
+
+    hue, saturation, _ = colorsys.rgb_to_hsv(*base_color.default_value[:3])
+    value = random.uniform(0.0, 1.0)
+    base_color.default_value = (
+        *colorsys.hsv_to_rgb(hue, saturation, value),
+        base_color.default_value[3],
+    )
 
 
 def randomize_camera_rotation(
@@ -427,7 +492,16 @@ def randomize_slide_pos(
     new_scale.x *= new_dim_x / base_width
     new_scale.y *= new_dim_z / base_height
 
-    slide_obj.location = base_position + Vector((offset_x, 0, offset_z + z_offset))
+    world_offset = Vector((offset_x, 0, offset_z + z_offset))
+    # Since for some environments, a global parent exists,
+    # we may have to convert into the global coordinate system
+    # Otherwise the offsets will be wrong.
+    if slide_obj.parent is not None:
+        parent_transform = slide_obj.parent.matrix_world @ slide_obj.matrix_parent_inverse
+        local_offset = parent_transform.to_3x3().inverted() @ world_offset
+    else:
+        local_offset = world_offset
+    slide_obj.location = base_position + local_offset
     slide_obj.scale = new_scale
 
 
@@ -550,12 +624,15 @@ def create_placeholder_slides(directory: Path, count: int = 12, seed: int = 1234
         paths.append(path)
     return paths
 
-def _map_env_config(key: str) -> EnvironmentConfig:
-    if key.lower() == "clsl":
-        return ClassroomConfig()
-    if key.lower() == "uni":
+def _map_env_config(environment: Path) -> EnvironmentConfig:
+    env_name = environment.stem.lower()
+    if "ddlc" in env_name:
+        return DdlcClassroom()
+    if "lecture_hall" in env_name:
         return UniversityLectureHallConfig()
-    raise Exception("No env config was found for the key specified!")
+    if "classroomblender" in env_name:
+        return ClassroomConfig()
+    raise ValueError(f"No environment config matches Blender file '{environment.name}'")
 
 def generate_dataset(config: GeneratorConfig) -> None:
     """Generate images and minimal slide annotations."""
@@ -603,8 +680,6 @@ def generate_dataset(config: GeneratorConfig) -> None:
         camera_min_focal_length=config.camera_min_focal_length,
         camera_max_focal_length=config.camera_max_focal_length,
     )
-    env_config = _map_env_config(config.env_config_selected)
-
     counter = 0
     for environment, environment_samples in assignments.items():
         if not environment_samples:
@@ -613,12 +688,18 @@ def generate_dataset(config: GeneratorConfig) -> None:
             f"Loading environment {environment.name} for {len(environment_samples)} sample(s).",
             flush=True,
         )
+        env_config = _map_env_config(environment)
         bpy.ops.wm.open_mainfile(filepath=str(environment), load_ui=False)
         _set_render_settings(bpy.context.scene, config)
 
         camera = bpy.data.objects.get(config.camera_name)
         projection_screen = bpy.data.objects.get(config.proj_screen_name)
         human = bpy.data.objects.get(config.human_name)
+        background = None
+        if env_config.change_bg_color:
+            background = bpy.data.objects.get(config.background_name)
+            if background is None:
+                raise ValueError(f"Background object {config.background_name!r} was not found")
         if camera is None:
             camera = bpy.context.scene.camera
         if camera is None:
@@ -643,7 +724,7 @@ def generate_dataset(config: GeneratorConfig) -> None:
             tuple(round(c, 4) for c in projection_screen_base_position),
         )
 
-        for sample_index, slide, _sample_seed in environment_samples:
+        for sample_index, slide, _ in environment_samples:
             counter+=1
             _debug(
                 config,
@@ -657,6 +738,8 @@ def generate_dataset(config: GeneratorConfig) -> None:
                 split_by_slide[slide.slide_id],
             )
             reset_environment(projection_screen, camera, human, projection_screen_base_position, camera_base_position, projection_screen_base_scale, human_base_position)
+            if env_config.change_bg_color:
+                randomize_bg_color(background)
             corners = alter_environment(bpy,
                               Vector,
                               Euler,
@@ -734,7 +817,6 @@ def _parse_args(argv: Iterable[str]) -> GeneratorConfig:
     parser.add_argument("--texture-limit", type=int, default=2048)
     parser.add_argument("--no-render-simplify", action="store_true")
     parser.add_argument("--debug", action="store_true", help="print debug progress information")
-    parser.add_argument("--env-config", type=str, help="Set the Environment Config to use when randomizing and rendering on a given Blender project")
     args = parser.parse_args(list(argv))
     return GeneratorConfig(
         slide_source_dir=args.slide_source_dir,
@@ -755,7 +837,6 @@ def _parse_args(argv: Iterable[str]) -> GeneratorConfig:
         texture_limit=args.texture_limit,
         simplify_render=not args.no_render_simplify,
         debug=args.debug,
-        env_config_selected=args.env_config,
     )
 
 
