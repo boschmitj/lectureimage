@@ -307,12 +307,13 @@ def compute_corners(Vector, projection_screen, screen_points_pos_y):
     else:
         y = min(corner.y for corner in corners)
 
-    # Select only those vertices with the same y component
+    # Select only those vertices with the same y component or every one if there are just 4 corners
+    if len(corners) == 4:
+        return corners
     selected_corners = [
         corner for corner in corners
         if abs(corner.y - y) < 1e-6
     ]
-
     return selected_corners
 
 def randomize_bg_color(background_obj):
