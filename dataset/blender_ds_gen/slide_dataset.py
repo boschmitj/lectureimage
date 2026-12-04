@@ -8,7 +8,9 @@ discovery and sampling policy.
 from __future__ import annotations
 
 import json
+import os
 import random
+import sys
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Callable, Iterable, Mapping, Sequence
@@ -17,6 +19,7 @@ DEFAULT_SLIDE_SOURCE_DIR = Path("/home/josh/Documents/Datasets/slide_dataset/Raw
 # Public configuration name used by Blender entry points.
 SLIDE_SOURCE_DIR = DEFAULT_SLIDE_SOURCE_DIR
 SUPPORTED_EXTENSIONS = frozenset({".jpg", ".jpeg", ".png"})
+DISCOVERY_CACHE_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -57,10 +60,29 @@ def _image_is_readable(path: Path) -> bool:
     try:
         from PIL import Image, UnidentifiedImageError
     except ImportError as exc:
-        raise SlideDiscoveryError(
-            "Pillow is required to validate slide images; install it with "
-            "`python -m pip install Pillow`."
-        ) from exc
+        package_paths = []
+        conda_prefix = os.environ.get("CONDA_PREFIX")
+        if conda_prefix:
+            python_version = f"python{sys.version_info.major}.{sys.version_info.minor}"
+            package_paths.append(
+                Path(conda_prefix) / "lib" / python_version / "site-packages"
+            )
+        app_data = os.environ.get("APPDATA") if sys.platform == "win32" else None
+        if app_data:
+            python_version = f"Python{sys.version_info.major}{sys.version_info.minor}"
+            package_paths.append(
+                Path(app_data) / "Python" / python_version / "site-packages"
+            )
+        for package_path in package_paths:
+            if package_path.is_dir() and str(package_path) not in sys.path:
+                sys.path.insert(0, str(package_path))
+        try:
+            from PIL import Image, UnidentifiedImageError
+        except ImportError:
+            raise SlideDiscoveryError(
+                "Pillow is required to validate slide images; install it in the "
+                "Blender Python environment."
+            ) from exc
 
     try:
         with Image.open(path) as image:
@@ -78,13 +100,16 @@ def discover_slides(
     *,
     cache_path: str | Path | None = None,
     progress: Callable[[int, int], None] | None = None,
+    trust_cache: bool = False,
 ) -> list[SlideRecord]:
     """Recursively discover readable slides below ``source_dir``.
 
-    The first three relative path components are interpreted as partition,
-    group ID, and deck ID.  Deeper paths are accepted, with the final
-    component treated as the slide filename.  Files that do not have the
-    expected dataset depth or are not readable images are skipped.
+    Paths may use ``partition/deck/slide`` or
+    ``partition/group/deck/slide`` layout. The shorter layout uses
+    ``"ungrouped"`` as its group ID. Deeper paths are accepted, with the
+    first three components interpreted as partition, group ID, and deck ID.
+    Files that do not have the expected dataset depth or are not readable
+    images are skipped.
     """
 
     root = Path(source_dir).expanduser()
@@ -92,28 +117,49 @@ def discover_slides(
         return []
 
     cache = Path(cache_path) if cache_path is not None else None
+    cached = None
+    cached_records = None
+    if cache is not None and cache.is_file():
+        try:
+            cached = json.loads(cache.read_text(encoding="utf-8"))
+            if cached.get("version") == DISCOVERY_CACHE_VERSION:
+                cached_records = [SlideRecord(**item) for item in cached["slides"]]
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            cached = None
+            cached_records = None
+    if trust_cache:
+        if cached_records is None:
+            raise ValueError(f"No valid slide cache available at {cache}")
+        return cached_records
+
     candidates = sorted(
         path for path in root.rglob("*")
         if path.is_file() and path.suffix.lower() in SUPPORTED_EXTENSIONS
     )
-    if cache is not None and cache.is_file():
+    if cached_records is not None:
         try:
-            cached = json.loads(cache.read_text(encoding="utf-8"))
-            if cached.get("root") == str(root.resolve()) and cached.get("files") == _file_signature(root, candidates):
-                return [SlideRecord(**item) for item in cached["slides"]]
-        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            if (
+                cached.get("root") == str(root.resolve())
+                and cached.get("files") == _file_signature(root, candidates)
+            ):
+                return cached_records
+        except (OSError, TypeError, ValueError):
             pass
 
     records: list[SlideRecord] = []
     total = len(candidates)
     for index, path in enumerate(candidates, start=1):
         relative = path.relative_to(root)
-        if len(relative.parts) < 4 or not _image_is_readable(path):
+        if len(relative.parts) < 3 or not _image_is_readable(path):
             if progress is not None:
                 progress(index, total)
             continue
 
-        partition, group_id, deck_id = relative.parts[:3]
+        if len(relative.parts) == 3:
+            partition, deck_id = relative.parts[:2]
+            group_id = "ungrouped"
+        else:
+            partition, group_id, deck_id = relative.parts[:3]
         filename = relative.name
         source_path = relative.as_posix()
         records.append(
@@ -131,6 +177,7 @@ def discover_slides(
     if cache is not None:
         cache.parent.mkdir(parents=True, exist_ok=True)
         cache_payload = json.dumps({
+            "version": DISCOVERY_CACHE_VERSION,
             "root": str(root.resolve()),
             "files": _file_signature(root, candidates),
             "slides": [record.to_dict() for record in records],

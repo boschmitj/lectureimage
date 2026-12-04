@@ -30,6 +30,10 @@ from slide_dataset import (
 )
 
 
+class SlideFitError(ValueError):
+    """Raised when a source slide cannot fit within its configured screen bounds."""
+
+
 @dataclass
 class EnvironmentConfig:
     background_max_x: float
@@ -116,6 +120,7 @@ class GeneratorConfig:
     human_name: str = "Human"
     background_name: str = "Background"
     debug: bool = False
+    trust_slide_cache: bool = False
 
     def validate(self) -> None:
         if self.samples < 0 or self.width <= 0 or self.height <= 0:
@@ -475,7 +480,7 @@ def randomize_slide_pos(
     available_half_height = max_offset_z - abs(z_offset)
     max_dim_x = min(2 * max_offset_x, 2 * available_half_height * image_aspect)
     if max_offset_x <= 0 or max_offset_z <= 0 or min_dim_x > max_dim_x:
-        raise ValueError("Slide cannot fit within the configured screen bounds")
+        raise SlideFitError("Slide cannot fit within the configured screen bounds")
 
     mode_dim_x = min(max(base_width, min_dim_x), max_dim_x)
     new_dim_x = (
@@ -583,6 +588,7 @@ def _set_render_settings(scene: Any, config: GeneratorConfig) -> None:
     for engine in (config.render_engine, "BLENDER_EEVEE_NEXT", "BLENDER_EEVEE", scene.render.engine):
         if engine in available:
             scene.render.engine = engine
+            _debug(config, f"Using engine {engine}")
             break
     scene.render.resolution_x = config.width
     scene.render.resolution_y = config.height
@@ -600,7 +606,7 @@ def _set_render_settings(scene: Any, config: GeneratorConfig) -> None:
             scene.render.simplify_ao = True
         if hasattr(scene.render, "texture_limit"):
             scene.render.texture_limit = config.texture_limit
-    if scene.render.engine == "BLENDER_EEVEE_NEXT":
+    if scene.render.engine in {"BLENDER_EEVEE_NEXT", "BLENDER_EEVEE"}:
         eevee = getattr(scene, "eevee", None)
         if eevee and hasattr(eevee, "taa_render_samples"):
             eevee.taa_render_samples = min(config.render_samples, 16)
@@ -675,7 +681,22 @@ def generate_dataset(config: GeneratorConfig) -> None:
         "debug=", config.debug,
     )
     source_root = config.slide_source_dir.expanduser()
-    slides = discover_slides(source_root, cache_path=config.output_dir / ".slide_discovery.json")
+    slide_cache_path = config.output_dir / ".slide_discovery.json"
+    if config.trust_slide_cache:
+        print(f"Using validated slide cache {slide_cache_path}.", flush=True)
+    else:
+        print(f"Discovering slides under {source_root}...", flush=True)
+
+    def report_discovery_progress(completed: int, total: int) -> None:
+        if completed % 1000 == 0 or completed == total:
+            print(f"Checked {completed}/{total} candidate images.", flush=True)
+
+    slides = discover_slides(
+        source_root,
+        cache_path=slide_cache_path,
+        progress=None if config.trust_slide_cache else report_discovery_progress,
+        trust_cache=config.trust_slide_cache,
+    )
     _debug(config, "discovered", len(slides), "slides from", source_root)
     if not slides:
         source_root = config.output_dir / "_placeholder_slides"
@@ -704,7 +725,6 @@ def generate_dataset(config: GeneratorConfig) -> None:
         camera_min_focal_length=config.camera_min_focal_length,
         camera_max_focal_length=config.camera_max_focal_length,
     )
-    counter = 0
     for environment, environment_samples in assignments.items():
         if not environment_samples:
             continue
@@ -749,7 +769,6 @@ def generate_dataset(config: GeneratorConfig) -> None:
         )
 
         for sample_index, slide, _ in environment_samples:
-            counter+=1
             _debug(
                 config,
                 "sample",
@@ -764,13 +783,22 @@ def generate_dataset(config: GeneratorConfig) -> None:
             reset_environment(projection_screen, camera, human, projection_screen_base_position, camera_base_position, projection_screen_base_scale, human_base_position)
             if env_config.change_bg_color:
                 randomize_bg_color(background)
-            corners = alter_environment(bpy,
-                              Vector,
-                              Euler,
-                              camera_config,
-                              env_config,
-                              config,
-                              source_root / slide.source_path)
+            try:
+                corners = alter_environment(
+                    bpy,
+                    Vector,
+                    Euler,
+                    camera_config,
+                    env_config,
+                    config,
+                    source_root / slide.source_path,
+                )
+            except SlideFitError as exc:
+                print(
+                    f"Skipping sample {sample_index} ({slide.slide_id}): {exc}",
+                    flush=True,
+                )
+                continue
             pixel_coords, visibility = take_image(bpy,
                        config,
                        corners,
@@ -807,7 +835,7 @@ def generate_dataset(config: GeneratorConfig) -> None:
                 "pixel_coordinates": pixel_coords,
                 "visibility": visibility,
             })
-            print(f"=== [INFO]: Image {counter} done.")
+            print(f"=== [INFO]: Image {sample_index} done.", flush=True)
 
     _debug(config, "annotation counts:", {name: len(v) for name, v in annotations.items()})
     for split, values in annotations.items():
@@ -842,6 +870,11 @@ def _parse_args(argv: Iterable[str]) -> GeneratorConfig:
     parser.add_argument("--texture-limit", type=int, default=2048)
     parser.add_argument("--no-render-simplify", action="store_true")
     parser.add_argument("--debug", action="store_true", help="print debug progress information")
+    parser.add_argument(
+        "--trust-slide-cache",
+        action="store_true",
+        help="use the existing validated discovery cache without rescanning source files",
+    )
     args = parser.parse_args(list(argv))
     return GeneratorConfig(
         slide_source_dir=args.slide_source_dir,
@@ -862,6 +895,7 @@ def _parse_args(argv: Iterable[str]) -> GeneratorConfig:
         texture_limit=args.texture_limit,
         simplify_render=not args.no_render_simplify,
         debug=args.debug,
+        trust_slide_cache=args.trust_slide_cache,
     )
 
 
